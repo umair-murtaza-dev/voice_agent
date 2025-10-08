@@ -1,0 +1,15 @@
+# Python
+venv/
+.venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Env files
+.env
+.env.*
+
+# OS junk (optional)
+.DS_Store
