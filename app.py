@@ -236,8 +236,7 @@ async def handoff(request: Request):
     except Exception as e:
         return JSONResponse({"ok": False, "error": "twilio update failed", "detail": str(e), "callSid": call_sid}, status_code=500)
 
-
-@app.post("/transfer")
+@app.api_route("/transfer", methods=["GET", "POST", "HEAD"])
 async def transfer(request: Request):
     """
     Stop the Twilio <Start><Stream> to Vapi and dial a human (PRIMARY_NUMBER).
@@ -284,6 +283,7 @@ async def transfer_result(request: Request):
         method="POST",
         record="record-from-answer"  # optional
     )
+    print("=============>> [/transfer_result] FALLBACK_NUMBER =", FALLBACK_NUMBER)
     dial.number(FALLBACK_NUMBER)
     return twiml_response(vr)
 
