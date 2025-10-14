@@ -1,12 +1,9 @@
-# app.py  (FastAPI + Twilio Media Streams <-> Vapi WebSocket bridge)
-# NOTE: If you committed real creds, rotate after testing.
 
 import os
 import asyncio
 import base64
 import json
 from urllib.parse import urlunsplit
-from env import load_env_from_dotenv
 
 import requests
 import websockets
@@ -14,17 +11,12 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import PlainTextResponse
 from twilio.twiml.voice_response import VoiceResponse, Dial
 from twilio.rest import Client
+from fastapi.responses import JSONResponse
+from typing import Optional
 import math
 import struct
+import re
 
-
-"""
-Load environment variables early. For local development, values are read from a
-.env file (if present). In production, provide variables via the process
-environment (e.g., container env, secrets manager, or hosting config). No
-secrets are hardcoded in the source code.
-"""
-load_env_from_dotenv()
 
 # --------- Credentials / Numbers ----------
 required_env_keys = [
@@ -37,6 +29,12 @@ required_env_keys = [
     "FALLBACK_NUMBER" 
 ]
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(override=True)
+except Exception:
+    pass
+
 missing = [k for k in required_env_keys if not os.getenv(k)]
 if missing:
     raise RuntimeError(
@@ -45,20 +43,40 @@ if missing:
 
 TWILIO_ACCOUNT_SID = os.environ["TWILIO_ACCOUNT_SID"]
 TWILIO_AUTH_TOKEN  = os.environ["TWILIO_AUTH_TOKEN"]
-
+ 
 VAPI_API_KEY = os.environ["VAPI_API_KEY"]
 ASSISTANT_ID = os.environ["ASSISTANT_ID"]
-
-# Outbound caller ID (Twilio number you own), primary and fallback humans (PSTN)
+ 
+ # Outbound caller ID (Twilio number you own), primary and fallback humans (PSTN)
 OUTBOUND_CALLER_ID = os.environ["OUTBOUND_CALLER_ID"]
 PRIMARY_NUMBER     = os.environ["PRIMARY_NUMBER"]
 FALLBACK_NUMBER    = os.environ["FALLBACK_NUMBER"]  # optional; set in .env for real fallback
+
+def _mask(n: Optional[str]) -> str:
+    if not n: return ""
+    s = re.sub(r"[^\d+]", "", n)
+    return s[:4] + "…" + s[-2:] if len(s) > 6 else s
+
+print("[CONFIG] OUTBOUND_CALLER_ID=", _mask(OUTBOUND_CALLER_ID),
+      "PRIMARY_NUMBER=", _mask(PRIMARY_NUMBER),
+      "FALLBACK_NUMBER=", _mask(FALLBACK_NUMBER))
 
 twilio_client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
 app = FastAPI()
 
 LAST_CALL_SID = None
 # ------------------ Helpers / Audio utils ------------------
+
+INBOUND_META = {"from": None, "to": None}
+
+def same_number(a: str, b: str) -> bool:
+    """Normalize and compare E.164-ish numbers safely."""
+    if not a or not b:
+        return False
+    import re
+    na = re.sub(r"[^\d+]", "", str(a))
+    nb = re.sub(r"[^\d+]", "", str(b))
+    return na == nb
 
 def twiml_response(vr: VoiceResponse) -> PlainTextResponse:
     return PlainTextResponse(str(vr), media_type="text/xml")
@@ -110,10 +128,17 @@ async def send_mark(ws: WebSocket, stream_sid: str, name: str):
 # ------------------ HTTP: Twilio webhooks ------------------
 MODE = os.getenv("STREAM_MODE", "connect")  # "connect" or "start"
 
+
 @app.post("/voice")
 async def voice(request: Request):
     form = await request.form()
     call_sid = form.get("CallSid", "")
+
+    # NEW: record inbound legs for anti-loop
+    INBOUND_META["from"] = form.get("From")
+    INBOUND_META["to"]   = form.get("To")
+    print(f"[VOICE] inbound From={INBOUND_META['from']} To={INBOUND_META['to']} CallSid={call_sid}")
+    
     global LAST_CALL_SID
     if call_sid:
         LAST_CALL_SID = call_sid
@@ -125,7 +150,7 @@ async def voice(request: Request):
     vr = VoiceResponse()
     if MODE == "start":
         s = vr.start()
-        s.stream(url=ws_url, track="both_tracks")
+        s.stream(url=ws_url)
         vr.pause(length=60)
     else:
         with vr.connect() as c:
@@ -134,14 +159,19 @@ async def voice(request: Request):
 
 
 
+CALLSID_RE = re.compile(r"^CA[a-fA-F0-9]{32}$")
+
+def normalize_call_sid(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    v = str(val).strip()
+    if "{{" in v or "}}" in v:   # unrendered template; treat as invalid
+        return None
+    return v if CALLSID_RE.match(v) else None
+
 @app.post("/handoff")
 async def handoff(request: Request):
-    """
-    Called by Vapi API Request tool to escalate to a human.
-    Accept callSid via JSON, form, or query string, plus several alias keys.
-    """
-    # Parse body safely (json or form)
-    content_type = request.headers.get("content-type", "")
+    content_type = (request.headers.get("content-type") or "").lower()
     try:
         if content_type.startswith("application/json"):
             body = await request.json()
@@ -149,23 +179,27 @@ async def handoff(request: Request):
             body = dict(await request.form())
     except Exception:
         body = {}
-
-    # Also read query params
     qp = dict(request.query_params)
-    print("[/handoff] query params:", qp)
 
-    # Try common keys
+    # If Vapi put a JSON string into "arguments", merge it into body
+    if isinstance(body.get("arguments"), str):
+        try:
+            arg_obj = json.loads(body["arguments"])
+            if isinstance(arg_obj, dict):
+                body.update(arg_obj)
+        except Exception:
+            pass
+
     def pick_call_sid(d: dict) -> str:
         if not isinstance(d, dict):
             return ""
         for k in ("callSid", "CallSid", "callId", "call_id", "twilioCallSid"):
-            if k in d and d[k]:
+            if d.get(k):
                 return d[k]
-        # nested shapes often seen in integrations
         call = d.get("call") or {}
         if isinstance(call, dict):
             for k in ("sid", "callSid", "id"):
-                if k in call and call[k]:
+                if call.get(k):
                     return call[k]
         telephony = d.get("telephony") or {}
         if isinstance(telephony, dict):
@@ -174,33 +208,33 @@ async def handoff(request: Request):
                 return tw["callSid"]
         return ""
 
-    call_sid = pick_call_sid(body) or pick_call_sid(qp) or qp.get("callSid") or qp.get("CallSid")
+    candidate = (
+        pick_call_sid(body)
+        or pick_call_sid(qp)
+        or qp.get("callSid")
+        or qp.get("CallSid")
+    )
 
-    # Development fallback: use last observed CallSid from /voice
+    # Validate; fall back to LAST_CALL_SID if needed
     global LAST_CALL_SID
-    if not call_sid and LAST_CALL_SID:
-        print("[/handoff] using LAST_CALL_SID fallback:", LAST_CALL_SID)
-        call_sid = LAST_CALL_SID
+    call_sid = normalize_call_sid(candidate) or normalize_call_sid(LAST_CALL_SID)
 
     if not call_sid:
-        print("[/handoff] 400 missing callSid",
-              "headers=", dict(request.headers),
-              "query=", qp,
-              "body=", body)
-        return PlainTextResponse("missing callSid", status_code=400)
+        return JSONResponse(
+            {"ok": False, "error": "missing or invalid callSid", "received": {"body": body, "query": qp}},
+            status_code=400
+        )
 
-    # Tell Twilio to fetch /transfer TwiML (your existing transfer logic handles number + fallback)
     try:
+        transfer_url = str(request.url).replace("/handoff", "/transfer")
         await asyncio.to_thread(
             twilio_client.calls(call_sid).update,
-            url=str(request.url).replace("/handoff", "/transfer"),
+            url=transfer_url,
             method="POST",
         )
-        print("[/handoff] handoff requested for", call_sid)
-        return PlainTextResponse("", status_code=204)
+        return JSONResponse({"ok": True, "callSid": call_sid, "redirectedTo": transfer_url}, status_code=200)
     except Exception as e:
-        print("[/handoff] Twilio update error:", e)
-        return PlainTextResponse("twilio update failed", status_code=500)
+        return JSONResponse({"ok": False, "error": "twilio update failed", "detail": str(e), "callSid": call_sid}, status_code=500)
 
 
 @app.post("/transfer")
@@ -221,6 +255,7 @@ async def transfer(request: Request):
         method="POST",
         record="record-from-answer"    # optional; remove if you don't want recordings
     )
+    print("=============>> [/transfer] PRIMARY_NUMBER =", PRIMARY_NUMBER)
     dial.number(PRIMARY_NUMBER)
     return twiml_response(vr)
 
